@@ -186,5 +186,7 @@ Next:
 4. Mixed procedures (desktop + browser) compiled into one Python script.
 5. Wayland backend (section 5).
 6. A small tray UI for start/stop/privacy and the verdict prompt on Windows.
+   (Done separately: the workflow UI, `hermes-teach ui`, diagrams with screenshots and runs live;
+   `graph.py`, `live.py`, `ui/`.)
 7. Gmail push (Pub/Sub) or IMAP IDLE instead of polling; a webhook listener
    for `workflow trigger` with HMAC.

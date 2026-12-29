@@ -114,6 +114,8 @@ class ProcStep:
     expect: dict[str, Any] = field(default_factory=dict)   # e.g. {window_title: "Saved*"}
     note: str = ""
     id: str = ""
+    screenshot: str = ""                 # file name in the procedure's `screenshots` dir (from the recording)
+    screenshot_xy: list[int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {}
@@ -141,6 +143,10 @@ class ProcStep:
             d["sensitive"] = True
         if self.expect:
             d["expect"] = dict(self.expect)
+        if self.screenshot:
+            d["screenshot"] = self.screenshot
+            if self.screenshot_xy:
+                d["screenshot_xy"] = list(self.screenshot_xy)
         return d
 
     @classmethod
@@ -155,12 +161,15 @@ class ProcStep:
             seconds=float(d.get("seconds", 0.0)), when=str(d.get("when", "") or ""),
             confirm=bool(d.get("confirm", False)), sensitive=bool(d.get("sensitive", False)),
             expect=dict(d.get("expect") or {}), note=str(d.get("note", "")), id=str(d.get("id", "")),
+            screenshot=str(d.get("screenshot", "") or ""),
+            screenshot_xy=[int(v) for v in d["screenshot_xy"]][:2] if d.get("screenshot_xy") else None,
         )
 
     @classmethod
     def from_step(cls, s: Step) -> "ProcStep":
         return cls(action=s.action, target=s.target, text=s.text, keys=list(s.keys),
-                   button=s.button, count=s.count, dx=s.dx, dy=s.dy, sensitive=s.sensitive)
+                   button=s.button, count=s.count, dx=s.dx, dy=s.dy, sensitive=s.sensitive,
+                   screenshot=s.shot, screenshot_xy=list(s.shot_xy) if s.shot_xy else None)
 
 
 @dataclass
@@ -174,6 +183,7 @@ class Procedure:
     steps: list[ProcStep] = field(default_factory=list)
     requires_confirmation: bool = False      # ask once before the whole run
     source_recording: str = ""
+    screenshots: str = ""                    # dir with step screenshots (relative to the procedure file)
 
     # --- (de)serialization -------------------------------------------------
     def to_dict(self) -> dict[str, Any]:
@@ -185,6 +195,8 @@ class Procedure:
             d["requires_confirmation"] = True
         if self.source_recording:
             d["source_recording"] = self.source_recording
+        if self.screenshots:
+            d["screenshots"] = self.screenshots
         if self.params:
             d["params"] = {}
             for p in self.params.values():
@@ -236,6 +248,7 @@ class Procedure:
             steps=[ProcStep.from_dict(s) for s in d.get("steps") or []],
             requires_confirmation=bool(d.get("requires_confirmation", False)),
             source_recording=str(d.get("source_recording", "")),
+            screenshots=str(d.get("screenshots", "") or ""),
         )
         proc.validate()
         return proc
@@ -321,6 +334,42 @@ _CONSTS = {"true": True, "false": False, "none": None, "True": True, "False": Fa
 
 
 _KEYWORD_ATTR = re.compile(r"\.(" + "|".join(keyword.kwlist) + r")\b")
+
+
+def _step_key(s: ProcStep) -> tuple[Any, ...]:
+    t = s.target
+    return (s.action.replace("browser.", ""), t.selector, t.element_name, t.automation_id, t.url,
+            t.window_title.lstrip("*"), t.x, t.y)
+
+
+def yaml_for_llm(proc: Procedure) -> str:
+    """The procedure as YAML without screenshot bookkeeping (the LLM does not need it)."""
+    d = proc.to_dict()
+    d.pop("screenshots", None)
+    for s in d.get("steps", []):
+        s.pop("screenshot", None)
+        s.pop("screenshot_xy", None)
+    return yaml.safe_dump(d, sort_keys=False, allow_unicode=True, width=100)
+
+
+def carry_screenshots(src: Procedure, dst: Procedure) -> Procedure:
+    """Re-attach screenshots after an LLM rewrite: a step keeps the picture of the source step with the same
+    action and target (the LLM only sees the procedure without them)."""
+    if not dst.screenshots:
+        dst.screenshots = src.screenshots
+    pool: dict[tuple[Any, ...], list[ProcStep]] = {}
+    for s in src.steps:
+        if s.screenshot:
+            pool.setdefault(_step_key(s), []).append(s)
+    for s in dst.steps:
+        if s.screenshot:
+            continue
+        cands = pool.get(_step_key(s))
+        if cands:
+            s.screenshot, s.screenshot_xy = cands[0].screenshot, cands[0].screenshot_xy
+            if len(cands) > 1:
+                cands.pop(0)
+    return dst
 
 
 def _parse(expr: str, extended: bool = False) -> ast.Expression:

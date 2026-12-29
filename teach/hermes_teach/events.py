@@ -98,6 +98,8 @@ class Step:
     dy: int = 0
     sensitive: bool = False        # text was typed into a password field (masked)
     t: float = 0.0
+    shot: str = ""                 # screenshot file (full screen or browser viewport) taken at this step
+    shot_xy: list[int] | None = None   # where the action happened, in screenshot pixels
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"action": self.action}
@@ -116,6 +118,10 @@ class Step:
             d["dx"], d["dy"] = self.dx, self.dy
         if self.sensitive:
             d["sensitive"] = True
+        if self.shot:
+            d["shot"] = self.shot
+            if self.shot_xy:
+                d["shot_xy"] = list(self.shot_xy)
         d["t"] = round(self.t, 3)
         return d
 
@@ -127,6 +133,7 @@ class Step:
             button=d.get("button", "left"), count=int(d.get("count", 1)),
             dx=int(d.get("dx", 0)), dy=int(d.get("dy", 0)),
             sensitive=bool(d.get("sensitive", False)), t=float(d.get("t", 0.0)),
+            shot=str(d.get("shot", "") or ""), shot_xy=list(d["shot_xy"]) if d.get("shot_xy") else None,
         )
 
     def describe(self) -> str:

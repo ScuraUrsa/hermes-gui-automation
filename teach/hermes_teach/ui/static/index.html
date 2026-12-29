@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hermes · workflowy</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <button id="menu" class="menu-btn" title="Lista">☰</button>
+  <div class="brand">Hermes <span>workflowy</span></div>
+  <nav class="tabs">
+    <button data-tab="live" class="active">Na żywo <b id="live-count"></b></button>
+    <button data-tab="library">Biblioteka</button>
+  </nav>
+  <div class="crumbs" id="crumbs"></div>
+  <div class="tools">
+    <label class="follow"><input type="checkbox" id="follow" checked> śledź bieżący krok</label>
+    <button id="fit" title="Dopasuj do ekranu">Dopasuj</button>
+    <button id="zoom-in" title="Powiększ">+</button>
+    <button id="zoom-out" title="Pomniejsz">−</button>
+  </div>
+</header>
+<main>
+  <aside class="side" id="side"></aside>
+  <section class="canvas" id="canvas">
+    <div class="banner" id="banner" hidden></div>
+    <svg id="svg" xmlns="http://www.w3.org/2000/svg"><g id="viewport"></g></svg>
+    <div class="empty" id="empty">Wybierz workflow, procedurę, nagranie albo przebieg z listy po lewej.</div>
+    <div class="legend">
+      <span class="lg st-running">wykonywany</span><span class="lg st-waiting">czeka na Ciebie</span>
+      <span class="lg st-ok">zrobiony</span><span class="lg st-skipped">pominięty</span><span class="lg st-failed">błąd</span>
+    </div>
+  </section>
+  <aside class="panel" id="panel" hidden></aside>
+</main>
+<div class="lightbox" id="lightbox" hidden><div class="lb-inner"><img id="lb-img" alt=""><div class="lb-mark" id="lb-mark"></div></div><div class="lb-cap" id="lb-cap"></div></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

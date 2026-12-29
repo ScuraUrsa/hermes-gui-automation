@@ -153,6 +153,31 @@ steps:
 * Runs are recorded under `~/.hermes/teach/runs/<workflow>/<run>/run.json` and in the metrics as
   `workflow:<name>`.
 
+## Workflow UI: diagrams with screenshots, runs live
+
+```bash
+hermes-teach record --out rec.jsonl --screenshots rec-shots       # desktop: screen + crop per click
+hermes-teach record-browser https://... --out rec.jsonl --screenshots rec-shots   # viewport per step
+hermes-teach generalize rec.jsonl --name invoice --out invoice.yaml               # keeps the screenshots
+hermes-teach ui                                     # http://127.0.0.1:8765/
+hermes-teach ui --host 100.x.y.z --token "$(openssl rand -hex 16)"   # from the phone over Tailscale
+```
+
+* **Biblioteka**: workflows, procedures and recordings (also cua-driver agent trajectories,
+  `turn-NNNNN/` folders) as a flow of bubbles. Each step bubble shows the part of the screen
+  around the click; click it for the full screenshot with the click point. `when` / `if` /
+  `confirm_when` become diamonds with their branches side by side (`x` / `not x` and
+  `p == 'a'` / `p == 'b'` are drawn as one decision). A procedure step in a workflow opens
+  the procedure's own diagram.
+* **Na żywo**: every `run`, `workflow run|trigger|watch` writes a journal to
+  `~/.hermes/teach/live/<run_id>.jsonl` (step running / waiting for you / ok / skipped /
+  failed, which branch was taken, a screenshot after each step). The UI highlights the step
+  being executed, the question it is waiting on, the path taken; a running procedure shows
+  its progress inside the workflow bubble. `--no-live` / `--no-shots` turn this off; the
+  newest 200 runs are kept.
+* Standard library only, read-only, serves screenshots only by ids it handed out itself;
+  listening beyond localhost requires `--token`.
+
 ## LLM backends
 
 * Claude via the `anthropic` SDK (`ANTHROPIC_API_KEY`), default model `claude-opus-5-5`

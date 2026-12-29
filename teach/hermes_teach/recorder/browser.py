@@ -66,8 +66,10 @@ RECORDER_JS = r"""
     return el.closest('button, a, [role=button], [role=link], [role=tab], [role=menuitem], input[type=submit], input[type=button], summary, label') || el;
   }
   const send = (op, el, extra) => {
+    let xy = null;
+    try { if (el) { const r = el.getBoundingClientRect(); xy = [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]; } } catch (e) {}
     try { window.__hermesRecord(Object.assign({op, selector: el ? selector(el) : '', url: location.href,
-          tag: el ? el.tagName.toLowerCase() : '', text: el ? label(el) : ''}, extra || {})); } catch (e) {}
+          tag: el ? el.tagName.toLowerCase() : '', text: el ? label(el) : '', xy}, extra || {})); } catch (e) {}
   };
   const isText = (el) => el && ((el.tagName === 'INPUT' && !['checkbox', 'radio', 'submit', 'button', 'file', 'range', 'color'].includes(el.type)) || el.tagName === 'TEXTAREA' || el.isContentEditable);
   const fill = (el) => {
@@ -103,8 +105,12 @@ RECORDER_JS = r"""
 
 class BrowserRecorder:
     def __init__(self, out_path: str | Path, start_url: str = "about:blank", *, headless: bool = False,
-                 executable_path: str | None = None, user_data_dir: str | None = None) -> None:
+                 executable_path: str | None = None, user_data_dir: str | None = None,
+                 screenshots_dir: str | Path | None = None) -> None:
         self.out_path = Path(out_path)
+        self.screenshots_dir = Path(screenshots_dir) if screenshots_dir else None
+        self._last_fill_shot: dict[str, float] = {}
+        self._stopping = False
         self.start_url = start_url
         self.headless = headless
         self.executable_path = executable_path
@@ -127,7 +133,29 @@ class BrowserRecorder:
         for k in ("value", "key", "sensitive"):
             if k in payload:
                 data[k] = payload[k]
+        data.update(self._shot(payload))
         self._emit(BROWSER, data, tgt)
+
+    def _shot(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Viewport screenshot for the workflow UI (JPEG, so a long session stays small). Fills are throttled
+        to one picture per field per second; the newest one is kept on the merged step."""
+        if self.screenshots_dir is None or getattr(self, "page", None) is None or self._stopping:
+            return {}
+        t = time.monotonic() - self._t0
+        if payload.get("op") == "fill":
+            key = str(payload.get("selector", ""))
+            if t - self._last_fill_shot.get(key, -10.0) < 1.0:
+                return {}
+            self._last_fill_shot[key] = t
+        name = f"screen_{t:010.3f}.jpg"
+        try:
+            self.page.screenshot(path=str(self.screenshots_dir / name), type="jpeg", quality=70)
+        except Exception:          # page navigating away or already closed: the step just has no picture
+            return {}
+        out: dict[str, Any] = {"screen": name}
+        if isinstance(payload.get("xy"), list) and len(payload["xy"]) == 2:
+            out["screen_xy"] = [int(payload["xy"][0]), int(payload["xy"][1])]
+        return out
 
     def start(self) -> Any:
         """Open the browser and return the Playwright page (tests drive it directly)."""
@@ -136,7 +164,10 @@ class BrowserRecorder:
         self._t0 = time.monotonic()
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = open(self.out_path, "w", encoding="utf-8")
-        self._emit(MARK, {"mark": "start", "kind": "browser"})
+        if self.screenshots_dir:
+            self.screenshots_dir.mkdir(parents=True, exist_ok=True)
+        self._emit(MARK, {"mark": "start", "kind": "browser",
+                          **({"screenshots": str(self.screenshots_dir)} if self.screenshots_dir else {})})
         self._pw = sync_playwright().start()
         opts: dict[str, Any] = {"headless": self.headless}
         if self.executable_path:
@@ -177,6 +208,7 @@ class BrowserRecorder:
             self.page.wait_for_timeout(300)        # let pending bindings arrive
         except Exception:
             pass
+        self._stopping = True
         self._emit(MARK, {"mark": "stop"})
         try:
             self.context.close()

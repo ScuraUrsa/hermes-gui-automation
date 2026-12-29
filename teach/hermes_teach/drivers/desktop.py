@@ -146,6 +146,13 @@ class DesktopDriver:
             subprocess.Popen(shlex.split(command), start_new_session=True)
         time.sleep(self.action_delay)
 
+    def screenshot(self, path: str) -> None:
+        import mss
+        import mss.tools
+        with mss.mss() as sct:
+            img = sct.grab(sct.monitors[0])
+            mss.tools.to_png(img.rgb, img.size, level=6, output=path)
+
     def active_window_title(self) -> str:
         return str(self.plat.active_window().get("title", ""))
 
