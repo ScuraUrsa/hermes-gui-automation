@@ -22,7 +22,7 @@ import yaml
 from hermes_teach.generalize import SYSTEM as PROCEDURE_FORMAT
 from hermes_teach.generalize import extract_yaml
 from hermes_teach.llm import LLM
-from hermes_teach.procedure import Procedure, ProcedureError
+from hermes_teach.procedure import Procedure, ProcedureError, carry_screenshots, yaml_for_llm
 from hermes_teach.tiles import TILE_DOCS
 from hermes_teach.workflow import Workflow
 
@@ -108,7 +108,7 @@ def _workflow_summary(wfs: list[Workflow]) -> str:
 
 
 def llm_edit(llm: LLM, proc: Procedure, instruction: str, attempts: int = 2) -> Procedure:
-    prompt = ("Current procedure:\n```yaml\n" + proc.to_yaml() + "```\n\nUser's instruction:\n"
+    prompt = ("Current procedure:\n```yaml\n" + yaml_for_llm(proc) + "```\n\nUser's instruction:\n"
               + instruction.strip() + "\n\nReturn the full edited procedure YAML.")
     last_err = ""
     for _ in range(attempts):
@@ -120,7 +120,7 @@ def llm_edit(llm: LLM, proc: Procedure, instruction: str, attempts: int = 2) -> 
             data["version"] = proc.version + 1
             new = Procedure.from_dict(data)
             new.source_recording = proc.source_recording
-            return new
+            return carry_screenshots(proc, new)
         except (ProcedureError, yaml.YAMLError, TypeError, ValueError, KeyError) as e:
             last_err = str(e)
     raise ProcedureError(f"LLM could not produce a valid procedure: {last_err}")

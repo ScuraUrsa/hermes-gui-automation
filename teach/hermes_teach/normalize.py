@@ -46,6 +46,27 @@ def _is_text_char(ch: str | None) -> bool:
     return bool(ch) and len(ch) == 1 and (ch.isprintable() or ch == " ")
 
 
+def _shot_of(ev: RawEvent) -> tuple[str, list[int] | None]:
+    """Screenshot the recorder saved with this event: the full screen / viewport, else the click crop."""
+    d = ev.data or {}
+    if d.get("screen"):
+        xy = d.get("screen_xy")
+        return str(d["screen"]), [int(v) for v in xy][:2] if xy else None
+    if d.get("shot"):
+        tx = ev.target.x if ev.target and ev.target.x is not None else 80
+        ty = ev.target.y if ev.target and ev.target.y is not None else 80
+        return str(d["shot"]), [min(tx, 80), min(ty, 80)]
+    return "", None
+
+
+def screenshots_dir(events: Iterable[RawEvent]) -> str:
+    """The directory the recorder saved screenshots to (from its start mark), or ''."""
+    for ev in events:
+        if ev.kind == MARK and ev.data.get("mark") == "start":
+            return str(ev.data.get("screenshots", "") or "")
+    return ""
+
+
 def normalize(events: Iterable[RawEvent]) -> list[Step]:
     steps: list[Step] = []
     held: set[str] = set()
@@ -130,8 +151,9 @@ def normalize(events: Iterable[RawEvent]) -> list[Step]:
             dx = (ev.target.x or 0) - (down.target.x or 0)
             dy = (ev.target.y or 0) - (down.target.y or 0)
             if math.hypot(dx, dy) > DRAG_PX:
+                shot, xy = _shot_of(down)
                 steps.append(Step(action="drag", target=down.target, button=button,
-                                  dx=dx, dy=dy, t=down.t))
+                                  dx=dx, dy=dy, t=down.t, shot=shot, shot_xy=xy))
                 continue
             prev = steps[-1] if steps else None
             if (prev is not None and prev.action == "click" and prev.button == button
@@ -140,7 +162,8 @@ def normalize(events: Iterable[RawEvent]) -> list[Step]:
                     and abs((prev.target.y or 0) - (down.target.y or 0)) <= DOUBLE_CLICK_PX):
                 prev.count = 2
                 continue
-            steps.append(Step(action="click", target=down.target, button=button, t=down.t))
+            shot, xy = _shot_of(down)
+            steps.append(Step(action="click", target=down.target, button=button, t=down.t, shot=shot, shot_xy=xy))
             continue
 
         if ev.kind == SCROLL:
@@ -167,6 +190,20 @@ def normalize(events: Iterable[RawEvent]) -> list[Step]:
 
 
 def _browser_step(steps: list[Step], ev: RawEvent) -> None:
+    n = len(steps)
+    prev_last = steps[-1] if steps else None
+    _browser_step_inner(steps, ev)
+    shot, xy = _shot_of(ev)
+    if not shot:
+        return
+    if len(steps) > n:
+        steps[-1].shot, steps[-1].shot_xy = shot, xy
+    elif (prev_last is not None and steps and steps[-1] is prev_last and prev_last.action == "browser.fill"
+          and ev.data.get("op") == "fill"):
+        prev_last.shot, prev_last.shot_xy = shot, xy      # merged into the previous step: newest picture wins
+
+
+def _browser_step_inner(steps: list[Step], ev: RawEvent) -> None:
     op = ev.data.get("op", "")
     tgt = ev.target or Target()
     prev = steps[-1] if steps else None

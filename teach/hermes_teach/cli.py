@@ -16,6 +16,7 @@
     hermes-teach workflow watch [--once] [--interval 60]      # e-mail / file / schedule triggers
     hermes-teach workflow tiles
     hermes-teach ask "Pay 1200 PLN?" [--options tak,nie]       # test the question channel
+    hermes-teach ui [--port 8765] [--host <tailscale-ip> --token ...]  # diagrams + runs live
 """
 
 from __future__ import annotations
@@ -83,7 +84,7 @@ def cmd_record(a: argparse.Namespace) -> int:
 
 def cmd_record_browser(a: argparse.Namespace) -> int:
     from hermes_teach.recorder.browser import BrowserRecorder
-    rec = BrowserRecorder(a.out, a.url, headless=False, user_data_dir=a.profile)
+    rec = BrowserRecorder(a.out, a.url, headless=False, user_data_dir=a.profile, screenshots_dir=a.screenshots)
     rec.start()
     print(f"Recording browser to {a.out}. Close the browser window to stop.")
     rec.wait_closed()
@@ -115,6 +116,16 @@ def cmd_generalize(a: argparse.Namespace) -> int:
             variations = Path(variations[1:]).read_text(encoding="utf-8")
         proc = llm_generalize(from_env(), steps, proc, variations)
     out = Path(a.out or f"{proc.name}.yaml")
+    from hermes_teach.normalize import screenshots_dir
+    shots = screenshots_dir(read_events(a.recording))
+    if shots:
+        sp = Path(shots).expanduser()
+        if not sp.is_absolute():
+            sp = sp if sp.is_dir() else Path(a.recording).parent / sp
+        try:
+            proc.screenshots = os.path.relpath(sp.resolve(), out.resolve().parent)
+        except ValueError:          # another drive on Windows
+            proc.screenshots = str(sp.resolve())
     proc.save(out)
     print(f"Wrote {out} ({len(proc.steps)} steps, params: {', '.join(proc.params) or 'none'}).")
     unresolved = [c.name for c in proc.credentials.values() if c.item.startswith("FILL-ME")]
@@ -165,6 +176,15 @@ def cmd_run(a: argparse.Namespace) -> int:
             print(f"{'RUN ' if will else 'skip'} {i:3}. {s.action} {s.target.describe()} {render(s.text, values)}")
         return 0
     print(f"Running {proc.name} v{proc.version}")
+    if not a.no_live:
+        from hermes_teach.graph import procedure_graph
+        from hermes_teach.live import Journal
+        try:
+            runner.journal = Journal(home() / "live", "procedure", proc.name, procedure_graph(proc, a.procedure),
+                                     shots=not a.no_shots, meta={"mode": "replay"})
+            print(f"Live view: hermes-teach ui  ->  #run={runner.journal.run_id}")
+        except OSError as e:
+            print(f"(live view disabled: {e})")
     res = runner.run(params)
     print(f"Result: {res.status}" + (f" at step {res.failed_step}: {res.error}" if res.error else ""))
     if runner.recovered:
@@ -297,7 +317,9 @@ def _wf_runner(a: argparse.Namespace, wf: Any, channel: Any, metrics: Metrics | 
         return _build_runner(proc, a, None if a.dry_run else _metrics(), confirm=confirm)
 
     return WorkflowRunner(wf, library=lib, channel=channel, runner_factory=runner_factory, metrics=metrics,
-                          dry_run=a.dry_run, log=lambda m: print("  " + m), runs_dir=home() / "runs")
+                          dry_run=a.dry_run, log=lambda m: print("  " + m), runs_dir=home() / "runs",
+                          live_dir=None if getattr(a, "no_live", False) else home() / "live",
+                          live_shots=not getattr(a, "no_shots", False) and not a.dry_run)
 
 
 def _payload(a: argparse.Namespace) -> dict[str, Any] | None:
@@ -413,6 +435,28 @@ def cmd_ask(a: argparse.Namespace) -> int:
     return 0 if answer is not None else 1
 
 
+def cmd_ui(a: argparse.Namespace) -> int:
+    from hermes_teach.ui.server import UIState, serve
+    token = a.token or os.environ.get("HERMES_TEACH_UI_TOKEN", "")
+    if a.host not in ("127.0.0.1", "localhost", "::1") and not token:
+        print("Listening beyond localhost needs --token (screenshots can show private data).")
+        return 2
+    rec_dirs = [Path(d).expanduser() for d in (a.recordings or [])] or [home() / "recordings", Path.cwd()]
+    state = UIState(home(), _library(a), rec_dirs, token=token)
+    srv = serve(state, a.host, a.port)
+    url = f"http://{a.host}:{srv.server_address[1]}/" + (f"?token={token}" if token else "")
+    print(f"Workflow UI: {url}  (Ctrl+C stops)")
+    if a.open:
+        import webbrowser
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    srv.server_close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="hermes-teach", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -420,7 +464,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("record", help="record desktop input (Windows / Linux X11)")
     p.add_argument("--out", default="recording.jsonl")
-    p.add_argument("--screenshots", help="save a crop around every click here")
+    p.add_argument("--screenshots", help="save the screen and a crop around every click here (for the workflow UI)")
     p.add_argument("--delay", type=float, default=0)
     p.add_argument("--max-seconds", type=float, default=0)
     p.set_defaults(fn=cmd_record)
@@ -429,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("url")
     p.add_argument("--out", default="recording.jsonl")
     p.add_argument("--profile", help="persistent browser profile dir")
+    p.add_argument("--screenshots", help="save a viewport screenshot per step here (for the workflow UI)")
     p.set_defaults(fn=cmd_record_browser)
 
     p = sub.add_parser("steps", help="show normalized steps of a recording")
@@ -457,6 +502,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--secrets-provider", choices=["bitwarden", "bws", "env"])
     p.add_argument("--recover", action="store_true", help="LLM vision fallback for lost click targets")
     p.add_argument("--streak", type=int, default=DEFAULT_STREAK)
+    p.add_argument("--no-live", action="store_true", help="don't write the live journal for the workflow UI")
+    p.add_argument("--no-shots", action="store_true", help="live journal without screenshots after each step")
     p.set_defaults(fn=cmd_run)
 
     p = sub.add_parser("verdict", help="accept or reject the last run")
@@ -511,6 +558,8 @@ def main(argv: list[str] | None = None) -> int:
     runopts.add_argument("--profile", help="persistent browser profile dir")
     runopts.add_argument("--secrets-provider", choices=["bitwarden", "bws", "env"])
     runopts.add_argument("--recover", action="store_true")
+    runopts.add_argument("--no-live", action="store_true", help="don't write the live journal for the workflow UI")
+    runopts.add_argument("--no-shots", action="store_true", help="live journal without screenshots")
     runopts.add_argument("--no-verdict", action="store_true", default=True, help=argparse.SUPPRESS)
     runopts.add_argument("--streak", type=int, default=DEFAULT_STREAK, help=argparse.SUPPRESS)
 
@@ -539,6 +588,16 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_wf_tiles)
     p = wsub.add_parser("list", parents=[common], help="workflows in the library")
     p.set_defaults(fn=cmd_wf_list)
+
+    p = sub.add_parser("ui", help="web UI: workflow diagrams with screenshots, runs live")
+    p.add_argument("--host", default="127.0.0.1", help="use the Tailscale address to open it from the phone")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--token", help="required when --host is not localhost (or HERMES_TEACH_UI_TOKEN)")
+    p.add_argument("--dir", action="append", help="extra directory with procedures/ and workflows/")
+    p.add_argument("--skills-dir", help="Hermes skills directory (default ~/.hermes/skills)")
+    p.add_argument("--recordings", action="append", help="directory with recordings (*.jsonl, cua-driver turn-*)")
+    p.add_argument("--open", action="store_true", help="open the browser")
+    p.set_defaults(fn=cmd_ui)
 
     a = ap.parse_args(argv)
     return int(a.fn(a))

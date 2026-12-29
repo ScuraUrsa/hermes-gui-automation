@@ -99,7 +99,8 @@ class DesktopRecorder:
         self._fh = open(self.out_path, "w", encoding="utf-8")
         self._worker = threading.Thread(target=self._work, name="hermes-teach-recorder", daemon=True)
         self._worker.start()
-        self._enqueue(MARK, {"mark": "start", "platform": os.name})
+        self._enqueue(MARK, {"mark": "start", "platform": os.name,
+                             **({"screenshots": str(self.screenshots_dir)} if self.screenshots_dir else {})})
         self._listeners = [
             mouse.Listener(on_click=self._on_click, on_scroll=self._on_scroll),
             keyboard.Listener(on_press=self._on_press, on_release=self._on_release),
@@ -209,9 +210,12 @@ class DesktopRecorder:
         if win.get("title") and win.get("title") != prev:
             self._write(RawEvent(t=t, kind=WINDOW, target=self._target(win)))
 
-    def _shot(self, x: int, y: int, t: float) -> str:
+    def _shot(self, x: int, y: int, t: float) -> dict[str, Any]:
+        """Save a 160 px crop around the click (``shot``) and the whole screen (``screen``, with the click
+        position in its pixels as ``screen_xy``) so the workflow UI can show what the step looked like."""
         if self.screenshots_dir is None:
-            return ""
+            return {}
+        out: dict[str, Any] = {}
         try:
             import mss
             import mss.tools
@@ -220,9 +224,16 @@ class DesktopRecorder:
                 img = sct.grab(box)
                 name = f"click_{t:010.3f}.png"
                 mss.tools.to_png(img.rgb, img.size, output=str(self.screenshots_dir / name))
-                return name
+                out["shot"] = name
+                mon = sct.monitors[0]
+                full = sct.grab(mon)
+                name = f"screen_{t:010.3f}.png"
+                mss.tools.to_png(full.rgb, full.size, level=6, output=str(self.screenshots_dir / name))
+                out["screen"] = name
+                out["screen_xy"] = [x - mon["left"], y - mon["top"]]
         except Exception:
-            return ""
+            pass
+        return out
 
     def _work(self) -> None:
         while True:
@@ -249,9 +260,9 @@ class DesktopRecorder:
                     except Exception:
                         elem = None
                     self._focus_cache = (0.0, {})   # focus probably moves with the click
-                    shot = self._shot(x, y, t)
-                    if shot:
-                        data = {**data, "shot": shot}
+                    shots = self._shot(x, y, t)
+                    if shots:
+                        data = {**data, **shots}
                 self._write(RawEvent(t=t, kind=kind, data={k: v for k, v in data.items() if k not in ("x", "y")},
                                      target=self._target(win, x, y, elem)))
             elif kind == SCROLL:

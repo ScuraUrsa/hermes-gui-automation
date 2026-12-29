@@ -61,6 +61,9 @@ class BrowserDriver:
         else:
             raise DriverError(f"unknown browser action {action}")
 
+    def screenshot(self, path: str) -> None:
+        self.page.screenshot(path=path, type="jpeg", quality=70)
+
     def active_window_title(self) -> str:
         return self.page.title()
 

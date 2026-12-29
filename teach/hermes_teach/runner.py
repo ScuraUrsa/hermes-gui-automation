@@ -35,8 +35,10 @@ class Runner:
                  secrets: SecretStore | None = None, confirm: ConfirmFn = _deny,
                  metrics: Metrics | None = None, expect_timeout: float = 10.0,
                  log: Callable[[str], None] | None = None, resolve_secrets: bool = True,
-                 recover: Callable[[ProcStep, Exception], bool] | None = None) -> None:
+                 recover: Callable[[ProcStep, Exception], bool] | None = None,
+                 journal: Any = None) -> None:
         self.proc = procedure
+        self.journal = journal        # hermes_teach.live.Journal: step events for the workflow UI
         self.resolve_secrets = resolve_secrets   # False = dry run, secrets shown as <secret>
         self.desktop = desktop
         self.browser_factory = browser_factory
@@ -54,6 +56,28 @@ class Runner:
         values = self.proc.resolve_params(params)
         return [(i, s, (not s.when) or evaluate(s.when, values)) for i, s in enumerate(self.proc.steps, 1)]
 
+    def _j(self, node: str, status: str, **extra: Any) -> None:
+        if self.journal is not None:
+            try:
+                self.journal.step(node, status, **extra)
+            except OSError:
+                pass        # the live view is a nice-to-have; never fail a run because of it
+
+    def _shot(self, step: ProcStep, i: int) -> str:
+        """Screenshot after a step for the live view (only if the journal wants them and the driver can)."""
+        if self.journal is None or not getattr(self.journal, "shots", False):
+            return ""
+        drv = self._browser if step.action.startswith("browser.") else self.desktop
+        fn = getattr(drv, "screenshot", None)
+        if fn is None:
+            return ""
+        try:
+            path = self.journal.shots_dir / f"s{i}.{'jpg' if step.action.startswith('browser.') else 'png'}"
+            fn(str(path))
+            return str(path) if path.exists() else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
     def _browser_driver(self) -> Any:
         if self._browser is None:
             if self.browser_factory is None:
@@ -70,29 +94,47 @@ class Runner:
             needed = self.proc.used_credentials(values)
             if needed and self.resolve_secrets:
                 self.secrets.check_ready(needed)
-            if self.proc.requires_confirmation and not self.confirm(
-                    f"Run '{self.proc.name}' with {values}?"):
-                res.status = "cancelled"
-                return res
+            if self.proc.requires_confirmation:
+                q = f"Run '{self.proc.name}' with {values}?"
+                self._j("start", "waiting", question=q)
+                if not self.confirm(q):
+                    self._j("start", "cancelled")
+                    res.status = "cancelled"
+                    return res
+            self._j("start", "ok")
             for i, step in enumerate(self.proc.steps, 1):
                 if step.when and not evaluate(step.when, values):
                     res.skipped.append(i)
+                    self._j(f"s{i}", "skipped", reason=f"when: {step.when}")
                     continue
                 res.failed_step = i
+                t0 = time.time()
                 text = render(step.text, values, self.secrets.lookup if self.resolve_secrets else None)
                 shown_text = "***" if step.sensitive else text
                 shown = self.secrets.redact(f"{i}. {step.action} {step.target.describe()} {shown_text}")
-                if step.confirm and not self.confirm(f"Step {shown} — continue?"):
-                    res.status = "cancelled"
-                    return res
+                if step.confirm:
+                    q = f"Step {shown} — continue?"
+                    self._j(f"s{i}", "waiting", question=q)
+                    if not self.confirm(q):
+                        self._j(f"s{i}", "cancelled")
+                        res.status = "cancelled"
+                        return res
+                self._j(f"s{i}", "running")
                 self.log(shown)
                 try:
-                    self._execute(step, text, values)
-                except DriverError as e:
-                    if self.recover is None or not self.recover(step, e):
-                        raise
-                    self.recovered.append(i)
-                self._check_expect(step)
+                    try:
+                        self._execute(step, text, values)
+                    except DriverError as e:
+                        if self.recover is None or not self.recover(step, e):
+                            raise
+                        self.recovered.append(i)
+                    self._check_expect(step)
+                except Exception as e:
+                    self._j(f"s{i}", "failed", error=self.secrets.redact(f"{type(e).__name__}: {e}"),
+                            screenshot=self._shot(step, i), duration=round(time.time() - t0, 2))
+                    raise
+                self._j(f"s{i}", "ok", screenshot=self._shot(step, i), duration=round(time.time() - t0, 2),
+                        recovered=True if i in self.recovered else None)
                 res.executed.append(shown)
             res.failed_step = None
         except (DriverError, SecretError, Exception) as e:  # noqa: BLE001 - every failure is recorded
@@ -100,6 +142,10 @@ class Runner:
             res.error = self.secrets.redact(f"{type(e).__name__}: {e}")
         finally:
             res.duration = time.time() - started
+            if self.journal is not None:
+                if res.status == "ok":
+                    self._j("end", "ok")
+                self.journal.end(res.status, res.error)
             if self._browser is not None:
                 try:
                     self._browser.close()

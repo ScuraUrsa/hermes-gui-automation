@@ -23,7 +23,15 @@ import yaml
 
 from hermes_teach.events import Step, Target
 from hermes_teach.llm import LLM
-from hermes_teach.procedure import Credential, Param, Procedure, ProcedureError, ProcStep
+from hermes_teach.procedure import (
+    Credential,
+    Param,
+    Procedure,
+    ProcedureError,
+    ProcStep,
+    carry_screenshots,
+    yaml_for_llm,
+)
 
 _CHECK_ROLES = {"check_box", "checkbox", "check_box_menu_item", "radio_button", "toggle_button"}
 
@@ -169,8 +177,9 @@ Rules:
 
 def build_prompt(steps: list[Step], draft: Procedure, user_description: str) -> str:
     return (
-        "Recorded steps (JSON):\n" + json.dumps([s.to_dict() for s in steps], ensure_ascii=False, indent=1)
-        + "\n\nHeuristic draft procedure:\n```yaml\n" + draft.to_yaml() + "```\n\n"
+        "Recorded steps (JSON):\n" + json.dumps([{k: v for k, v in s.to_dict().items() if k not in ("shot", "shot_xy")}
+                                                for s in steps], ensure_ascii=False, indent=1)
+        + "\n\nHeuristic draft procedure:\n```yaml\n" + yaml_for_llm(draft) + "```\n\n"
         + "What the user says about this procedure and how it should vary:\n"
         + (user_description.strip() or "(nothing; generalize sensibly)")
         + "\n\nReturn the improved procedure YAML."
@@ -196,7 +205,7 @@ def llm_generalize(llm: LLM, steps: list[Step], draft: Procedure, user_descripti
         try:
             proc = Procedure.from_dict(extract_yaml(reply))
             proc.source_recording = draft.source_recording
-            return proc
+            return carry_screenshots(draft, proc)
         except (ProcedureError, yaml.YAMLError, TypeError, ValueError) as e:
             last_err = str(e)
     raise ProcedureError(f"LLM could not produce a valid procedure: {last_err}")

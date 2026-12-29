@@ -500,8 +500,12 @@ class WorkflowRunner:
                  runner_factory: RunnerFactory | None = None, metrics: Metrics | None = None,
                  dry_run: bool = False, log: Callable[[str], None] | None = None,
                  llm_factory: Callable[[], Any] | None = None, runs_dir: str | Path | None = None,
-                 depth: int = 0, ask_timeout: float = 3600) -> None:
+                 depth: int = 0, ask_timeout: float = 3600, live_dir: str | Path | None = None,
+                 live_shots: bool = False, journal: Any = None) -> None:
         self.wf = wf
+        self.live_dir = Path(live_dir) if live_dir else None   # write a live journal for the workflow UI
+        self.live_shots = live_shots
+        self.journal = journal        # set by a parent workflow (child journal) or by run() from live_dir
         self.library = library or Library()
         self.channel = channel or ScriptedChannel(default="yes")
         self.runner_factory = runner_factory
@@ -582,6 +586,15 @@ class WorkflowRunner:
         if self.runner_factory is None:
             raise ProcedureError("no procedure runner configured (drivers)")
         runner = self.runner_factory(proc)
+        if self.journal is not None and hasattr(runner, "journal"):
+            from hermes_teach.graph import procedure_graph
+            try:
+                path: Any = self.library._find(str(cfg["procedure"]), "procedure")
+            except ProcedureError:
+                path = None
+            runner.journal = self.journal.child("procedure", proc.name, procedure_graph(proc, path),
+                                                node=f"step:{step.id}")
+            self._j(f"step:{step.id}", "running", child=runner.journal.run_id)
         if step.confirm or step.confirm_when:
             # the workflow author decided when to ask (threshold, always); the user has answered or the
             # case is below the threshold, so the procedure's own confirm steps don't ask again
@@ -606,6 +619,11 @@ class WorkflowRunner:
                              metrics=self.metrics, dry_run=self.dry_run, log=lambda m: self.log("  " + m),
                              llm_factory=self.llm_factory, runs_dir=self.runs_dir, depth=self.depth + 1,
                              ask_timeout=self.ask_timeout)
+        if self.journal is not None:
+            from hermes_teach.graph import workflow_graph
+            sub.journal = self.journal.child("workflow", child.name, workflow_graph(child, self.library),
+                                             node=f"step:{step.id}")
+            self._j(f"step:{step.id}", "running", child=sub.journal.run_id)
         res = sub.run(inputs, cfg.get("payload") if isinstance(cfg.get("payload"), dict) else None)
         out = {**res.outputs, "status": res.status, "ok": res.status == "ok", "error": res.error,
                "workflow": child.name}
@@ -621,11 +639,25 @@ class WorkflowRunner:
         values: dict[str, Any] = {}
         rt = Runtime(channel=self.channel, dry_run=self.dry_run, log=self.log, llm_factory=self.llm_factory,
                      ask_timeout=self.ask_timeout)
+        if self.journal is None and self.live_dir is not None:
+            from hermes_teach.graph import workflow_graph
+            from hermes_teach.live import Journal
+            try:
+                self.journal = Journal(self.live_dir, "workflow", self.wf.name, workflow_graph(self.wf, self.library),
+                                       run_id=run_id, shots=self.live_shots,
+                                       meta={"dry_run": self.dry_run, "mode": mode})
+            except OSError:
+                self.journal = None
         try:
             values = self.wf.resolve_inputs(inputs or {})
             ctx = self._context(values, payload or {}, run_id)
+            self._j("start", "ok", trigger=_payload_summary(payload or {}).get("subject") or None)
+            if self.wf.extract:
+                self._j("extract", "running")
             ctx["extract"] = res.extract = self._extract(ctx, rt)
             ctx.update(res.extract)
+            if self.wf.extract:
+                self._j("extract", "ok", values=_jsonable(res.extract))
             self.log(f"workflow {self.wf.name} v{self.wf.version} run {run_id}"
                      + (" (dry run)" if self.dry_run else ""))
             if self.wf.requires_confirmation and not self.dry_run and not is_yes(
@@ -634,6 +666,7 @@ class WorkflowRunner:
             stop: _Stop | None = None
             for step in self.wf.steps:
                 if stop is not None and not step.always:
+                    self._j(f"step:{step.id}", "skipped", reason="wcześniejszy krok się nie udał")
                     continue
                 sr = self._run_step(step, ctx, rt)
                 res.steps.append(sr)
@@ -643,12 +676,17 @@ class WorkflowRunner:
             if stop is not None:
                 raise stop
             res.outputs = render_value(self.wf.outputs, ctx) if self.wf.outputs else {}
+            self._j("end", "ok")
         except _Stop as s:
             res.status, res.error = s.status, s.error
         except (ProcedureError, TileError, Exception) as e:  # noqa: BLE001 - every failure is recorded
             res.status, res.error = "failed", f"{type(e).__name__}: {e}"
         finally:
             res.duration = time.time() - started
+            if self.journal is not None:
+                if res.status != "ok" and self.wf.extract and not res.extract:
+                    self._j("extract", "failed", error=res.error)
+                self.journal.end(res.status, res.error)
             self.log(res.summary())
             if self.runs_dir is not None and not self.dry_run:
                 res.run_dir = self._write_run(run_id, values, payload or {}, res)
@@ -669,14 +707,26 @@ class WorkflowRunner:
             if unmet:
                 sr.status, sr.reason = "skipped", f"needs {unmet}"
                 return sr
-            if step.if_ and not evaluate(step.if_, ctx, extended=True):
-                sr.status, sr.reason = "skipped", f"if: {step.if_}"
-                return sr
+            if step.if_:
+                taken = evaluate(step.if_, ctx, extended=True)
+                self._j(f"if:{step.id}", "ok", branch="tak" if taken else "nie")
+                if not taken:
+                    sr.status, sr.reason = "skipped", f"if: {step.if_}"
+                    return sr
             cfg = render_value(step.config, ctx)
-            if step.confirm or (step.confirm_when and evaluate(step.confirm_when, ctx, extended=True)):
+            ask = bool(step.confirm)
+            if step.confirm_when:
+                ask = bool(evaluate(step.confirm_when, ctx, extended=True))
+                self._j(f"cw:{step.id}", "ok", branch="tak" if ask else "nie")
+            if ask:
+                q = render_value(step.confirm_text, ctx) if step.confirm_text else ""
+                self._j(f"ask:{step.id}", "waiting", question=str(q) or None)
                 if not self._ask_confirm(step, cfg, ctx):
+                    self._j(f"ask:{step.id}", "cancelled")
                     sr.status, sr.error = "cancelled", "not confirmed by the user"
                     return sr
+                self._j(f"ask:{step.id}", "ok", answer="tak")
+            self._j(f"step:{step.id}", "running")
             self.log(f"-> {step.describe()}")
             if step.uses == "procedure":
                 sr.outputs = self._run_procedure(step, cfg)
@@ -695,7 +745,16 @@ class WorkflowRunner:
             sr.status, sr.error = "failed", f"{type(e).__name__}: {e}"
         finally:
             sr.duration = time.time() - t0
+            self._j(f"step:{step.id}", sr.status, duration=round(sr.duration, 2),
+                    error=sr.error or None, reason=sr.reason or None)
         return sr
+
+    def _j(self, node: str, status: str, **extra: Any) -> None:
+        if self.journal is not None:
+            try:
+                self.journal.step(node, status, **extra)
+            except OSError:
+                pass
 
     def _write_run(self, run_id: str, inputs: dict[str, Any], payload: dict[str, Any], res: WfResult) -> str:
         d = self.runs_dir / self.wf.name / run_id
