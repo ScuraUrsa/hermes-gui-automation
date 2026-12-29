@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 KEEP_RUNS = 200
+MAX_SHOTS_MB = int(os.environ.get("HERMES_TEACH_LIVE_MAX_MB", "1024"))   # screenshots of finished runs, total
 
 
 def live_dir(home: str | Path | None = None) -> Path:
@@ -179,23 +180,40 @@ def list_runs(directory: str | Path, limit: int = 50) -> list[dict[str, Any]]:
     return out
 
 
-def prune(directory: str | Path, keep: int = KEEP_RUNS) -> None:
-    """Keep the newest ``keep`` journals (and their screenshot dirs); runs still going are never removed."""
+def _rm_shots(shots: Path) -> None:
+    if shots.is_dir():
+        for p in shots.iterdir():
+            p.unlink()
+        shots.rmdir()
+
+
+def prune(directory: str | Path, keep: int = KEEP_RUNS, max_mb: int = MAX_SHOTS_MB) -> None:
+    """Keep the newest ``keep`` journals (and their screenshot dirs) and at most ``max_mb`` of screenshots
+    (oldest runs lose their pictures first, the journal stays); runs still going are never touched."""
     d = Path(directory)
     try:
         files = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return
+    budget = max_mb * 1024 * 1024
+    for f in files[:keep]:
+        shots = d / f.stem
+        if not shots.is_dir():
+            continue
+        try:
+            size = sum(p.stat().st_size for p in shots.iterdir())
+            if budget - size < 0 and (read_journal(f) or [{}])[-1].get("ev") == "end":
+                _rm_shots(shots)
+            else:
+                budget -= size
+        except OSError:
+            pass
     for f in files[keep:]:
         ev = read_journal(f)
         if ev and ev[-1].get("ev") != "end" and pid_alive(int(ev[0].get("pid") or 0)):
             continue
         try:
             f.unlink()
-            shots = d / f.stem
-            if shots.is_dir():
-                for p in shots.iterdir():
-                    p.unlink()
-                shots.rmdir()
+            _rm_shots(d / f.stem)
         except OSError:
             pass

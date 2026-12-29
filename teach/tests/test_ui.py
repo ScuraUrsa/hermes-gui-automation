@@ -351,3 +351,17 @@ def test_browser_recording_screenshots_to_diagram(tmp_path):
     g = procedure_graph(Procedure.load(tmp_path / "web.yaml"), tmp_path / "web.yaml")
     with_shots = [n for n in g["nodes"].values() if n.get("screenshot")]
     assert len(with_shots) >= len(shot) and all(Path(n["screenshot"]).is_file() for n in with_shots)
+
+
+def test_prune_caps_screenshot_size(tmp_path):
+    from hermes_teach.live import prune
+    old = Journal(tmp_path, "procedure", "a", {})
+    (old.shots_dir / "s1.png").write_bytes(b"x" * 700_000)
+    old.end("ok")
+    time_new = Journal(tmp_path, "procedure", "b", {})
+    (time_new.shots_dir / "s1.png").write_bytes(b"x" * 700_000)
+    time_new.end("ok")
+    os.utime(old.path, (1, 1))
+    prune(tmp_path, max_mb=1)
+    assert not (tmp_path / old.run_id).exists() and old.path.exists()
+    assert (tmp_path / time_new.run_id / "s1.png").exists()
